@@ -659,15 +659,13 @@ int pxd_request_suspend(struct pxd_device *pxd_dev, bool skip_flush, bool coe)
 // external request to resume IO on fastpath device
 int pxd_request_resume(struct pxd_device *pxd_dev)
 {
-	int rc;
-
 	if (atomic_cmpxchg(&pxd_dev->fp.app_suspend, 1, 0) != 1) {
 		return -EINVAL;
 	}
 
 	pxd_resume_io(pxd_dev);
 	printk(KERN_NOTICE"device %llu resumed IO from userspace\n", pxd_dev->dev_id);
-	return rc;
+	return 0;
 }
 
 /*
