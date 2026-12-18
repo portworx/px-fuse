@@ -1441,6 +1441,29 @@ static int read_app_suspend(int pure_minor)
 }
 
 /*
+ * Send a notify message (PXD_SUSPEND, PXD_RESUME, ...) through the control
+ * fd, in the same way as px-storage (Pxd::suspend_io / Pxd::resume_io).
+ * Returns the writev() result: the full message length on success, or -1
+ * with errno set to the error that the driver returned.
+ */
+static ssize_t notify_write(int ctl_fd, int opcode, const void *arg, size_t arg_len)
+{
+    fuse_out_header oh{};
+    struct iovec iov[2];
+
+    oh.unique = 0;
+    oh.error = opcode;
+    oh.len = sizeof(oh) + arg_len;
+
+    iov[0].iov_base = &oh;
+    iov[0].iov_len = sizeof(oh);
+    iov[1].iov_base = const_cast<void *>(arg);
+    iov[1].iov_len = arg_len;
+
+    return writev(ctl_fd, iov, 2);
+}
+
+/*
  * Read /var/log/kern.log (or dmesg) tail to catch the underflow warning
  * emitted by pxd_resume_io when the caller tries to drop the counter
  * below 0. Returns true if the tag was seen since `since_offset`.
@@ -1661,6 +1684,83 @@ TEST_P(PxdFastpathTest, app_suspend_resume_and_double_request)
     ASSERT_TRUE(debug_read(pm, s));
     ASSERT_EQ(0, s.suspend);
     ASSERT_EQ(0, s.app_suspend);
+}
+
+/*
+ * PXD_SUSPEND / PXD_RESUME through the control fd, as px-storage sends
+ * them (FastpathCloneRequest in PX 3.7.1 and earlier). The sysfs 'S'/'R'
+ * verbs discard the return code, so app_suspend_resume_and_double_request
+ * cannot see it. px-storage aborts when the resume of a mounted device
+ * fails, so a resume that releases the userspace suspend must return the
+ * full message length, and must not return -EINVAL.
+ */
+TEST_P(PxdFastpathTest, app_suspend_resume_over_control_fd)
+{
+    pxd_add_ext_out add_ext{};
+    std::string name;
+    int minor;
+
+    add_ext.dev_id = 207;
+    add_ext.size = 100 * 1024 * 1024;
+    add_ext.queue_depth = 128;
+    add_ext.discard_size = PXD_LBS;
+    add_ext.open_mode = O_LARGEFILE | O_RDWR | O_DIRECT;
+    add_ext.enable_fp = 1;
+
+    create_backing_devices(2, 100);
+    setup_fastpath_paths(add_ext.paths);
+    dev_add_fastpath(add_ext, minor, name);
+
+    const int pm = minor & MINORMASK;
+    debug_state s{};
+    ASSERT_TRUE(debug_read(pm, s));
+    ASSERT_EQ(0, s.suspend);
+    ASSERT_EQ(0, s.app_suspend);
+
+    /* Same arguments as FastpathCloneRequest: flush, no coe. */
+    pxd_suspend suspend{};
+    suspend.dev_id = add_ext.dev_id;
+    suspend.skip_flush = false;
+    suspend.coe = false;
+    const ssize_t suspend_len = sizeof(fuse_out_header) + sizeof(suspend);
+
+    errno = 0;
+    ASSERT_EQ(suspend_len, notify_write(ctl_fd, PXD_SUSPEND, &suspend, sizeof(suspend)))
+        << "PXD_SUSPEND failed: " << strerror(errno);
+    ASSERT_TRUE(debug_read(pm, s));
+    ASSERT_EQ(1, s.suspend);
+    ASSERT_EQ(1, s.app_suspend);
+
+    /* A second userspace suspend is refused while the first one is held. */
+    errno = 0;
+    EXPECT_EQ(-1, notify_write(ctl_fd, PXD_SUSPEND, &suspend, sizeof(suspend)));
+    EXPECT_EQ(EBUSY, errno);
+    ASSERT_TRUE(debug_read(pm, s));
+    ASSERT_EQ(1, s.suspend);
+    ASSERT_EQ(1, s.app_suspend);
+
+    pxd_resume resume{};
+    resume.dev_id = add_ext.dev_id;
+    const ssize_t resume_len = sizeof(fuse_out_header) + sizeof(resume);
+
+    /* The resume that releases the userspace suspend must report success. */
+    errno = 0;
+    EXPECT_EQ(resume_len, notify_write(ctl_fd, PXD_RESUME, &resume, sizeof(resume)))
+        << "PXD_RESUME of a userspace-suspended device failed: " << strerror(errno);
+    ASSERT_TRUE(debug_read(pm, s));
+    ASSERT_EQ(0, s.suspend);
+    ASSERT_EQ(0, s.app_suspend);
+
+    /* No userspace suspend is held now, so a second resume is invalid. */
+    errno = 0;
+    EXPECT_EQ(-1, notify_write(ctl_fd, PXD_RESUME, &resume, sizeof(resume)));
+    EXPECT_EQ(EINVAL, errno);
+    ASSERT_TRUE(debug_read(pm, s));
+    ASSERT_EQ(0, s.suspend);
+    ASSERT_EQ(0, s.app_suspend);
+
+    /* IO flows again after the resume. */
+    perform_io_test(name);
 }
 
 /*
